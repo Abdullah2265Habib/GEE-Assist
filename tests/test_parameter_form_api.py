@@ -73,6 +73,33 @@ def view(app, monkeypatch, tmp_path):
     form.deleteLater()
 
 
+def test_focus_out_of_coord_spins_keeps_a_searched_boundary(view):
+    """Clicking elsewhere on the page fires editingFinished on the coordinate spins even when
+    nothing was typed; it must not replace a searched polygon with its 4-corner bounding box."""
+    from backend.dto import PlaceDTO
+
+    lahore = {"type": "Polygon",
+              "coordinates": [[[74.0, 31.3], [74.6, 31.3], [74.6, 31.7], [74.3, 31.8], [74.0, 31.6], [74.0, 31.3]]]}
+    view.set_place_area(PlaceDTO(name="Lahore", display_name="Lahore, Pakistan", kind="city",
+                                 aoi=json.dumps(lahore)))
+    assert json.loads(view._drawn_aoi) == lahore  # the polygon is the AOI
+
+    view._on_bbox_typed()  # as when focus leaves a spin after a click elsewhere
+    assert json.loads(view._drawn_aoi) == lahore          # still the polygon, not a rectangle
+    assert view._drawn_name != "Rectangle"
+
+
+def test_typing_new_coordinates_still_makes_a_rectangle(view):
+    from backend.dto import PlaceDTO
+
+    view.set_place_area(PlaceDTO(name="Lahore", display_name="Lahore, Pakistan", kind="city",
+                                 aoi=json.dumps(SQUARE)))
+    view.min_lon_spin.setValue(70.0)  # the user actually changes a coordinate
+    view._on_bbox_typed()
+    assert view._drawn_name == "Rectangle"
+    assert len(json.loads(view._drawn_aoi)["coordinates"][0]) == 5  # a 4-corner box (closed ring)
+
+
 def test_fields_are_set_as_the_user_would(view):
     view.set_dataset("landsat8_l2")
     view.set_bands(["SR_B5", "SR_B4"])
@@ -106,7 +133,19 @@ def test_unknown_values_are_refused(view):
 def test_analysis_none_means_download_only(view):
     view.set_analysis("Water", ["NDWI"])
     view.set_analysis("", [])
-    assert view.collect_form().analysis_type == "" and view.processes_field.isHidden()
+    form = view.collect_form()
+    assert form.analysis_type == "" and form.processes == []
+
+
+def test_the_page_has_no_analysis_section(view):
+    """Analyses are run on the Analysis page; the request form only says what to download."""
+    from PyQt6.QtWidgets import QLabel
+
+    texts = [label.text() for label in view.findChildren(QLabel)]
+    assert not any(text.startswith("Analysis") for text in texts)
+    assert view.collect_form().analysis_type == ""  # the form on screen downloads only
+    view.reset()
+    assert view.collect_form().processes == []
 
 
 def test_a_drawn_area_switches_to_draw_mode(view):
@@ -215,3 +254,18 @@ def test_a_query_s_area_is_drawn_as_its_outline(view):
     assert "area (Sahiwal)" in filled and json.loads(form.aoi) == outline
     assert ("shape", json.dumps(outline)) in view.map_widget.calls
     assert not any(call[0] == "bbox" for call in view.map_widget.calls)
+
+
+def test_downloads_go_into_the_open_projects_folder(view):
+    from backend.dto.project_dto import ProjectDTO
+
+    form = view
+    assert form.output_dir_edit.isReadOnly() and form.browse_button.isHidden()
+    assert "Create or open a project" in form.output_dir_edit.placeholderText()
+    project = ProjectDTO(id="p1", name="MyProject", folder="C:/work/MyProject")
+    form.set_project(project)
+    assert form.output_dir_edit.text() == project.downloads_dir
+    form.reset()
+    assert form.output_dir_edit.text() == project.downloads_dir  # a new form still downloads into the project
+    form.set_project(None)
+    assert form.output_dir_edit.text() == ""

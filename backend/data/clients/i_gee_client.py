@@ -16,6 +16,10 @@ class IGEEClient(ABC):
     """Class diagram: IGEEClient. Gateway to Google Earth Engine."""
 
     @abstractmethod
+    def set_project(self, project: str) -> None:
+        """Use another Google Cloud project from now on (the next request connects with it)."""
+
+    @abstractmethod
     def fetch_chunk(
         self,
         chunk: ChunkDTO,
@@ -30,6 +34,18 @@ class IGEEClient(ABC):
 
         Raises:
             GEEError: GEE is not set up, refused the request, or has no images for it.
+        """
+
+    @abstractmethod
+    def fetch_feature_collection(self, asset_id: str, aoi_geojson: str = "", limit: int = 5000,
+                                 clip: str = "area") -> dict:
+        """A GEE FeatureCollection as a GeoJSON dict, clipped to ``aoi_geojson`` and capped at ``limit``.
+
+        ``clip`` is ``"area"`` for polygon layers, ``"length"`` for line layers, or ``""`` to keep
+        features whole (points, or no clipping).
+
+        Raises:
+            GEEError: GEE is not set up, the asset is unknown, or it has no features for the area.
         """
 
     @abstractmethod

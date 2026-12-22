@@ -13,8 +13,10 @@ size, so they do not fail first.
 Responses are read as they stream in, so progress and speed are reported while a
 tile arrives, not only once it is complete (see ``_ChunkReporter``).
 
-Earth Engine must be signed in once on the computer (``earthengine authenticate``)
-and ``GEE_PROJECT`` in .env must name a Cloud project registered for Earth Engine.
+Earth Engine must be signed in once on the computer (Terminal > Sign in to Earth Engine...,
+i.e. ``gee login``; the installed app has no ``earthengine`` command)
+and the Earth Engine project (Options > Settings, or GEE_PROJECT in .env) must be a Cloud project
+registered for Earth Engine.
 """
 
 from __future__ import annotations
@@ -37,6 +39,10 @@ from backend.dto import CheckDTO, ChunkDTO, FormDTO
 from backend.dto.check_dto import CHECK_FAIL, CHECK_OK, CHECK_SKIP, CHECK_WARN
 from backend.exceptions import GEEError, GEERequestTooHeavyError, GEESetupError, ValidationError
 
+# How to sign in, in every message that asks for it. The installed app has no Python, so the
+# ``earthengine authenticate`` command does not exist for users: the app signs in itself.
+SIGN_IN_HOW = "Terminal → Sign in to Earth Engine… in the menu bar (or type 'gee login' in the terminal)"
+
 logger = logging.getLogger(__name__)
 
 PARALLEL_REQUESTS = 8      # tiles requested from GEE at the same time
@@ -54,7 +60,7 @@ NODATA = -9999.0           # value of pixels outside the AOI or without imagery
 
 # The steps of ``GEEClient.diagnose``, in order.
 CHECK_LIBRARY = "Earth Engine library"
-CHECK_PROJECT = "Cloud project (GEE_PROJECT)"
+CHECK_PROJECT = "Cloud project"
 CHECK_SIGN_IN = "Sign-in on this computer"
 CHECK_CONNECTION = "Connection"
 CHECK_REQUEST = "Test request"
@@ -77,6 +83,13 @@ class GEEClient(IGEEClient):
         self._splits: dict[str, int] = {}  # request -> times its tiles had to be split
         self._sessions = threading.local()  # one HTTP session per download thread
 
+    def set_project(self, project: str) -> None:
+        with self._lock:
+            project = project.strip()
+            if project != self._project:
+                self._project = project
+                self._initialized = False  # connect again, with the new project
+
     # ------------------------------------------------------------- set-up checks
     def diagnose(self) -> list[CheckDTO]:
         """Check the Earth Engine set-up step by step (``validate_access`` does it in one go)."""
@@ -97,7 +110,7 @@ class GEEClient(IGEEClient):
             _sign_in_check(ee),
         ]
         if not self._project:
-            return checks + [CheckDTO(CHECK_CONNECTION, CHECK_SKIP, "Needs GEE_PROJECT."),
+            return checks + [CheckDTO(CHECK_CONNECTION, CHECK_SKIP, "Needs the Earth Engine project."),
                              CheckDTO(CHECK_REQUEST, CHECK_SKIP, "Needs a connection.")]
 
         started = time.perf_counter()
@@ -125,9 +138,9 @@ class GEEClient(IGEEClient):
         if self._project:
             return CheckDTO(CHECK_PROJECT, CHECK_OK, self._project)
         return CheckDTO(
-            CHECK_PROJECT, CHECK_FAIL, "GEE_PROJECT is not set in .env.",
-            "Set GEE_PROJECT in .env to a Google Cloud project registered for Earth Engine "
-            "(https://code.earthengine.google.com/register), then restart GEE-Assist.",
+            CHECK_PROJECT, CHECK_FAIL, "No Earth Engine project is set.",
+            "Enter a Google Cloud project registered for Earth Engine in Options → Settings… "
+            "(register one at https://code.earthengine.google.com/register); it is used at once.",
         )
 
     # ------------------------------------------------------------- browser sign-in
@@ -142,6 +155,41 @@ class GEEClient(IGEEClient):
 
     def cancel_sign_in(self) -> None:
         self._sign_in.cancel()
+
+    # ------------------------------------------------------------- feature collections (vectors)
+    def fetch_feature_collection(self, asset_id: str, aoi_geojson: str = "", limit: int = 5000,
+                                 clip: str = "area") -> dict:
+        """A FeatureCollection as GeoJSON, clipped to the area of interest.
+
+        ``clip`` controls how the area restricts polygon vs line features:
+
+        * ``"area"`` (polygons): each feature is intersected with the area and empty results are
+          dropped, so "Pakistan" returns Pakistan — not every country whose box overlaps it.
+        * ``"length"`` (lines): the same, keeping features that still have length inside the area.
+        * ``""`` (points, or no clipping): features intersecting the area are kept as they are.
+        """
+        self._initialize()
+        ee = self._ee()
+        try:
+            collection = ee.FeatureCollection(asset_id)
+            if aoi_geojson:
+                geometry = ee.Geometry(json.loads(aoi_geojson))
+                collection = collection.filterBounds(geometry)
+                if clip in ("area", "length"):
+                    collection = collection.map(
+                        lambda feature: feature.intersection(geometry, ee.ErrorMargin(1)))
+                    measure = (lambda f: f.geometry().area(1)) if clip == "area" else (lambda f: f.geometry().length(1))
+                    collection = (collection.map(lambda f: f.set("_measure", measure(f)))
+                                  .filter(ee.Filter.gt("_measure", 0)))
+            data = collection.limit(int(limit)).getInfo()
+        except GEEError:
+            raise
+        except Exception as exc:
+            raise _error(exc, self._project) from exc
+        features = data.get("features") if isinstance(data, dict) else None
+        if not features:
+            raise GEEError("Earth Engine returned no features for this area. Try a larger area or another dataset.")
+        return data
 
     # ------------------------------------------------------------- access
     def validate_access(self) -> bool:
@@ -162,8 +210,8 @@ class GEEClient(IGEEClient):
                 return
             if not self._project:
                 raise GEESetupError(
-                    "Earth Engine is not configured: set GEE_PROJECT in .env to a Google Cloud "
-                    "project registered for Earth Engine."
+                    "Earth Engine is not configured: enter your Google Cloud project registered for "
+                    "Earth Engine in Options → Settings…"
                 )
             try:
                 self._ee().Initialize(project=self._project)
@@ -543,7 +591,7 @@ class _TileProgress:
 
 # ----------------------------------------------------------------------------- set-up checks
 def _sign_in_check(ee: Any) -> CheckDTO:
-    """Whether Earth Engine has been signed in on this computer (``earthengine authenticate``)."""
+    """Whether Earth Engine has been signed in on this computer (``gee login``)."""
     try:
         path = str(ee.oauth.get_credentials_path())
     except Exception:
@@ -555,7 +603,7 @@ def _sign_in_check(ee: Any) -> CheckDTO:
     where = f" at {path}" if path else ""
     return CheckDTO(
         CHECK_SIGN_IN, CHECK_WARN, f"No saved Earth Engine sign-in{where}; other Google credentials are tried.",
-        "Sign in to Earth Engine on this computer (earthengine authenticate).",
+        f"Sign in to Earth Engine on this computer: {SIGN_IN_HOW}.",
     )
 
 
@@ -601,11 +649,11 @@ def _explain(exc: Exception, project: str) -> str:
             "then wait a few minutes and press Retry."
         )
     if "authenticate" in lowered or "credentials" in lowered or "authorize" in lowered:
-        return "Earth Engine is not signed in on this computer. Run `earthengine authenticate` once, then try again."
+        return f"Earth Engine is not signed in on this computer. Sign in once with {SIGN_IN_HOW}, then try again."
     if "not registered" in lowered or "permission" in lowered or ("not found" in lowered and "project" in lowered):
         return (
             f"The Cloud project '{project}' cannot use Earth Engine. Register it at "
-            "https://code.earthengine.google.com/register or set GEE_PROJECT to another project."
+            "https://code.earthengine.google.com/register or choose another project in Options → Settings…"
         )
     if _is_too_heavy(text):
         return (

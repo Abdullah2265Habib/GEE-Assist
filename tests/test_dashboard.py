@@ -10,10 +10,11 @@ import pytest  # noqa: E402
 
 PyQt6 = pytest.importorskip("PyQt6")
 from PyQt6.QtCore import pyqtSignal  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow, QPushButton  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel, QMainWindow, QPushButton, QToolButton  # noqa: E402
 
 from backend.business.facade import IBusinessFacade  # noqa: E402
 from backend.dto import FormDTO  # noqa: E402
+from backend.dto.project_dto import AnalysisRecordDTO, ProjectDTO  # noqa: E402
 from backend.dto.user_dto import UserDTO  # noqa: E402
 from frontend.gkonsol.history import GkonsolStore  # noqa: E402
 from frontend.views import home_window  # noqa: E402
@@ -34,6 +35,9 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
+PROJECT = ProjectDTO(id="p1", name="MyProject", folder="D:/work/MyProject")
+
+
 def _user(role: str = "user") -> UserDTO:
     return UserDTO(id="1", username="ayesha", full_name="Ayesha Khan", role=role)
 
@@ -47,6 +51,9 @@ def home(app, monkeypatch, tmp_path):
     facade.list_downloads.return_value = []
     facade.get_chunk_size_mb.return_value = 500
     facade.get_current_user.return_value = _user()
+    facade.get_current_project.return_value = PROJECT
+    facade.list_projects.return_value = [PROJECT]
+    facade.get_analysis_results.return_value = []
     window = HomeWindow(facade, _user())
     yield window
     window.terminal.shutdown()
@@ -56,20 +63,19 @@ def home(app, monkeypatch, tmp_path):
 def test_opens_on_the_dashboard_with_a_greeting(home):
     assert home.current_page() is home.dashboard
     assert home.dashboard.greeting.text() == "Welcome, Ayesha"
-    assert home.back_button.isHidden()
+    assert not hasattr(home, "back_button")  # the logo leads home instead
     assert not home.side_bar.is_expanded() and home.downloads_button.text() == ""  # collapsed: icons only
 
 
 def test_query_input_button_opens_the_parameter_form(home):
-    home.dashboard.query_tile.button.click()
+    home.query_input_button.click()
 
     assert isinstance(home.current_page(), StubQueryWorkspace)
-    assert not home.back_button.isHidden()
 
 
-def test_back_button_returns_from_query_input(home):
+def test_the_logo_returns_from_query_input(home):
     home.show_query_input()
-    home.back_button.click()
+    home.side_bar.logo.click()
 
     assert home.current_page() is home.dashboard
 
@@ -80,24 +86,26 @@ def test_there_is_no_separate_dashboard_item(home):
     assert "Dashboard" not in names and "Db" not in names
 
 
-def test_back_button_returns_to_the_dashboard(home):
-    home.show_downloads()
-    assert not home.back_button.isHidden()
+def test_the_logo_returns_to_the_dashboard_from_any_page(home):
+    for show in (home.show_downloads, home.show_analysis, home.show_account, home.show_reports):
+        show()
+        assert home.current_page() is not home.dashboard
+        home.side_bar.logo.click()
+        assert home.current_page() is home.dashboard
+    assert home.side_bar.logo.toolTip() == "Dashboard"
 
-    home.back_button.click()
-    assert home.current_page() is home.dashboard and home.back_button.isHidden()
 
-
-def test_dashboard_has_the_logo_at_the_top_and_no_home_icon(home):
+def test_the_logo_stays_at_the_top_on_every_page_and_there_is_no_home_icon(home):
     home.show()
     QApplication.processEvents()
     top_margin = home.side_bar.layout().contentsMargins().top()
-    assert home.back_button.isHidden() and home.side_bar.logo.y() == top_margin
+    assert home.side_bar.logo.y() == top_margin
     assert "⌂" not in [label.text() for label in home.side_bar.findChildren(QLabel)]
+    assert "←" not in [button.text() for button in home.side_bar.findChildren(QToolButton)]
 
     home.show_downloads()
     QApplication.processEvents()
-    assert not home.back_button.isHidden() and home.side_bar.logo.y() > top_margin  # back button above it
+    assert home.side_bar.logo.y() == top_margin  # nothing appears above it any more
 
 
 def test_navigation_is_in_a_side_bar_without_the_app_name(home):
@@ -132,8 +140,13 @@ def test_profile_menu_offers_the_account_options(home, monkeypatch):
 
     assert len(shown) == 1
     names = [action.text() for action in home.account_menu.actions() if not action.isSeparator()]
-    assert names == ["Manage account  (coming soon)", "View account", "Sign-up details", "Sign out"]
-    assert not home.manage_account_action.isEnabled()
+    assert names == ["Manage account", "Sign-up details", "Sign out"]
+    assert home.manage_account_action.isEnabled()
+
+
+def test_a_changed_account_shows_in_the_side_bar(home):
+    home.account.user_changed.emit(UserDTO(id="1", username="ayesha", full_name="Ayesha Kiran Khan", role="user"))
+    assert home.profile.name.text() == "Ayesha Kiran Khan"
 
 
 def test_sign_out_is_in_the_account_menu(home):
@@ -145,11 +158,10 @@ def test_sign_out_is_in_the_account_menu(home):
     assert not [b for b in home.side_bar.findChildren(QPushButton) if b.text() in ("Sign out", "S")]
 
 
-def test_view_account_opens_the_account_page(home):
-    home.view_account_action.trigger()
+def test_manage_account_opens_the_account_page(home):
+    home.manage_account_action.trigger()
 
-    assert home.current_page() is not home.dashboard
-    assert not home.back_button.isHidden()
+    assert home.current_page() is home._account_page
 
 
 def test_signup_details_open_for_the_signed_in_user(home, monkeypatch):
@@ -160,20 +172,38 @@ def test_signup_details_open_for_the_signed_in_user(home, monkeypatch):
     assert opened == ["ayesha"]
 
 
-def test_unbuilt_workspaces_are_disabled_placeholders(home):
-    grid = home.dashboard.findChildren(type(home.dashboard.query_tile))
-    active = (home.dashboard.query_tile, home.dashboard.download_tile)
-    placeholders = [tile for tile in grid if tile not in active]
+def test_the_dashboard_has_no_workspace_cards(home):
+    """The pages are opened from the side bar: the dashboard does not repeat them.
 
-    assert len(placeholders) == 2  # Analysis and Reports
-    assert all(not tile.isEnabled() and tile.button is None for tile in placeholders)
+    The only buttons are the project quick-actions (Create / Open project) and "See more".
+    """
+    texts = [label.text() for label in home.dashboard.findChildren(QLabel)]
+    for name in ("Open Query Input", "Open Downloads", "Open Analysis", "Open Reports", "Coming soon"):
+        assert all(name not in text for text in texts)
+    buttons = set(home.dashboard.findChildren(QPushButton))
+    assert buttons == {home.dashboard.create_project_button, home.dashboard.open_project_button,
+                       home.dashboard.see_more}
 
 
-def test_download_card_opens_the_downloads_page(home):
-    home.dashboard.download_tile.button.click()
+def test_the_dashboard_create_and_open_project_buttons(app):
+    """The top-left buttons emit the create / open project signals the window wires up."""
+    from frontend.views.dashboard_view import DashboardView
 
+    dashboard = DashboardView()
+    created, opened = [], []
+    dashboard.new_project_requested.connect(lambda: created.append(1))
+    dashboard.open_project_requested.connect(lambda: opened.append(1))
+    dashboard.create_project_button.click()
+    dashboard.open_project_button.click()
+    assert created == [1] and opened == [1]
+    dashboard.deleteLater()
+
+
+def test_the_side_bar_opens_the_analysis_and_downloads_pages(home):
+    home.analysis_button.click()
+    assert home.current_page() is home.analysis
+    home.downloads_button.click()
     assert home.current_page() is home.downloads
-    assert home.downloads_button.isHidden() and not home.back_button.isHidden()
 
 
 def test_start_download_in_query_input_starts_the_job_and_shows_downloads(home, monkeypatch):
@@ -185,6 +215,34 @@ def test_start_download_in_query_input_starts_the_job_and_shows_downloads(home, 
 
     assert started == [form]
     assert home.current_page() is home.downloads
+
+
+def test_downloading_without_a_project_asks_to_create_one_first(home, monkeypatch):
+    started, asked = [], []
+    monkeypatch.setattr(home.downloads, "start", started.append)
+    home._facade.get_current_project.return_value = None
+    monkeypatch.setattr(home, "ask_for_project", lambda why="": asked.append(why))  # cancelled
+    home.query_input.download_requested.emit(FormDTO(dataset="sentinel2_sr", aoi="{}"))
+    assert asked and started == [] and home.current_page() is not home.downloads
+
+    def create_one():
+        home._facade.get_current_project.return_value = PROJECT
+        return PROJECT
+
+    monkeypatch.setattr(home, "ask_for_project", lambda why="": "new")
+    monkeypatch.setattr(home.projects, "new_project", create_one)
+    home.query_input.download_requested.emit(FormDTO(dataset="sentinel2_sr", aoi="{}"))
+    assert len(started) == 1 and home.current_page() is home.downloads
+
+
+def test_the_open_project_shows_in_the_title_dashboard_and_menu(home):
+    assert home.windowTitle() == "GEE-Assist — MyProject"
+    assert home.dashboard.project_heading.name.text() == "MyProject"
+    assert [item.project for item in home.dashboard.recent_items] == [PROJECT]
+    assert home.menu_bar.close_project.isEnabled()
+    home._facade.get_current_project.return_value = None
+    home.projects.close_project()
+    assert home.windowTitle() == "GEE-Assist" and not home.menu_bar.close_project.isEnabled()
 
 
 # ------------------------------------------------------------------ menu bar
@@ -222,15 +280,39 @@ def test_file_menu_new_request_sign_out_and_exit(home, monkeypatch):
     assert quits == [True]
 
 
-def test_view_menu_toggles_the_side_bar(home):
+def test_view_menu_keeps_the_side_bar_open(home):
     item = home.menu_bar.toggle_side_bar
-    assert not item.isChecked()  # the side bar starts collapsed
+    assert not item.isChecked()  # the side bar starts collapsed, opening on hover
 
     item.trigger()
-    assert home.side_bar.is_expanded() and item.isChecked()
+    assert home.side_bar.is_pinned() and home.side_bar.is_expanded() and item.isChecked()
 
-    home.side_bar.set_expanded(False, animate=False)  # e.g. by clicking the logo
-    assert not item.isChecked()
+    home.terminal.shell.submit("sidebar off")  # gkonsol switches the same thing
+    assert not home.side_bar.is_pinned() and not item.isChecked()
+
+
+def test_the_side_bar_floats_over_the_pages_until_it_is_kept_open(home):
+    from frontend.views.home_window import SideBarHost
+    from frontend.widgets.side_bar import COLLAPSED_WIDTH, EXPANDED_WIDTH
+
+    host = home.centralWidget()
+    assert isinstance(host, SideBarHost) and home.side_bar.parent() is host
+    assert host.layout().indexOf(home.side_bar) == -1  # not in the layout: over the pages
+    home.resize(1200, 800)
+    home.show()
+    QApplication.processEvents()
+    assert home.side_bar.geometry().topLeft().isNull() and home.side_bar.height() == host.height()
+    assert host.room.width() == COLLAPSED_WIDTH
+
+    home.side_bar.set_expanded(True, animate=False)  # opened by the pointer: the page does not move
+    QApplication.processEvents()
+    assert host.room.width() == COLLAPSED_WIDTH and home.side_bar.width() == EXPANDED_WIDTH
+    assert home.terminal_area.x() == COLLAPSED_WIDTH
+
+    home.side_bar.set_pinned(True)  # kept open: it takes its own room beside the page
+    QApplication.processEvents()
+    assert host.room.width() == EXPANDED_WIDTH and home.terminal_area.x() == EXPANDED_WIDTH
+    home.hide()
 
 
 def test_view_menu_full_screen_and_back(home, monkeypatch):
@@ -287,20 +369,19 @@ def test_help_menu_shows_the_about_box(home, monkeypatch):
     assert shown == ["About GEE-Assist"]
 
 
-@pytest.mark.parametrize("answer, restarted", [("Yes", True), ("No", False)])
-def test_choosing_a_theme_saves_it_and_restarts(home, monkeypatch, answer, restarted):
-    from PyQt6.QtWidgets import QMessageBox
+def test_choosing_a_theme_switches_it_live_without_restarting(home, monkeypatch):
+    from frontend import palette, theme
 
     saved, restarts = [], []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: getattr(QMessageBox.StandardButton, answer))
     monkeypatch.setattr(home_window.appearance, "save_theme", saved.append)
     monkeypatch.setattr(home_window, "restart_app", lambda: restarts.append(True))
 
     home.menu_bar.theme_actions["dark-green"].trigger()
 
-    assert (saved, bool(restarts)) == ((["dark-green"], True) if restarted else ([], False))
-    if not restarted:  # cancelled: the theme in use stays ticked
-        assert home.menu_bar.theme_actions["light"].isChecked()
+    assert saved == ["dark-green"] and not restarts      # kept for next time, applied now
+    assert palette.THEME == "dark-green" and theme.WHITE == palette.DARK_GREEN["WHITE"]
+    assert theme.ACCENT_SOLID == palette.DARK_GREEN["LEAF"]  # the buttons follow the theme
+    assert home.menu_bar.theme_actions["dark-green"].isChecked()
 
 
 def test_side_bar_offers_query_input_and_downloads_with_animated_icons(home):
@@ -313,11 +394,11 @@ def test_side_bar_offers_query_input_and_downloads_with_animated_icons(home):
 
     home.query_input_button.click()
     assert isinstance(home.current_page(), StubQueryWorkspace)
-    assert home.query_input_button.isHidden() and not home.downloads_button.isHidden()  # not its own page
+    assert not home.query_input_button.isHidden() and not home.downloads_button.isHidden()
 
     home.downloads_button.click()
     assert home.current_page() is home.downloads
-    assert not home.query_input_button.isHidden() and home.downloads_button.isHidden()
+    assert not home.query_input_button.isHidden() and not home.downloads_button.isHidden()
 
 
 # ------------------------------------------------------------------ terminal (gkonsol)
@@ -486,16 +567,14 @@ def test_view_on_a_completed_download_opens_the_viewer(home, monkeypatch):
     home.downloads.view_requested.emit("D:/downloads/x/x.tif")
 
     assert opened == ["D:/downloads/x/x.tif"]
-    assert home.current_page() is home.viewer and not home.back_button.isHidden()
-    home.back_button.click()
+    assert home.current_page() is home.viewer
+    home.side_bar.logo.click()
     assert home.current_page() is home.dashboard
 
 
 @pytest.mark.parametrize("chosen", ["C:/data/scene.tif", ""])
 def test_file_menu_opens_any_geotiff(home, monkeypatch, chosen):
     from PyQt6.QtWidgets import QFileDialog
-
-    from backend.config import DEFAULT_DOWNLOAD_DIR
 
     asked, opened = [], []
     monkeypatch.setattr(QFileDialog, "getOpenFileName",
@@ -504,23 +583,95 @@ def test_file_menu_opens_any_geotiff(home, monkeypatch, chosen):
 
     home.menu_bar.open_geotiff.trigger()
 
-    assert asked == [("Open GeoTIFF", str(DEFAULT_DOWNLOAD_DIR))]   # starts in the downloads folder
+    assert asked == [("Open GeoTIFF", PROJECT.downloads_dir)]   # starts in the project's downloads folder
     if chosen:
         assert opened == [chosen] and home.current_page() is home.viewer
     else:                                                          # cancelled: stay where we were
         assert opened == [] and home.current_page() is home.dashboard
 
 
-def test_show_on_map_lays_the_picture_over_the_query_input_map(home):
-    class FakeMap:
-        def __init__(self):
-            self.images = []
+def test_show_on_map_opens_the_picture_on_a_full_screen_map_and_stays_on_the_page(home, monkeypatch):
+    from PyQt6.QtWidgets import QWidget
 
-        def show_image(self, png, bounds, title):
-            self.images.append((png, bounds, title))
+    from frontend.views import full_map_window
 
-    home.query_input.form_view = type("Form", (), {"map_widget": FakeMap()})()
-    home.viewer.show_on_map_requested.emit(b"png", (73.0, 31.0, 73.2, 31.1), "x · NDVI")
+    opened = []
 
-    assert home.query_input.form_view.map_widget.images == [(b"png", (73.0, 31.0, 73.2, 31.1), "x · NDVI")]
-    assert isinstance(home.current_page(), StubQueryWorkspace)
+    class FakeMapWindow(QWidget):  # the real one loads the web map
+        def __init__(self, png, bounds, title, extras=None):
+            super().__init__()
+            opened.append((png, bounds, title, extras))
+
+        def showFullScreen(self):  # noqa: N802 (Qt API)
+            opened.append("full screen")
+
+    monkeypatch.setattr(full_map_window, "FullMapWindow", FakeMapWindow)
+    home.show_analysis()
+    extras = full_map_window.MapExtras()
+    home.analysis.show_on_map_requested.emit(b"png", (73.0, 31.0, 73.2, 31.1), "x · NDVI", extras)
+
+    assert opened == [(b"png", (73.0, 31.0, 73.2, 31.1), "x · NDVI", extras), "full screen"]
+    assert home.current_page() is home.analysis   # it used to jump to the Query Input form
+    assert isinstance(home.full_map, FakeMapWindow)
+    home.full_map.close()
+
+
+def test_every_pages_button_stays_in_the_side_bar_on_every_page(home):
+    buttons = (home.query_input_button, home.downloads_button, home.analysis_button, home.explain_button,
+               home.terminal_button)
+    pages = (home.show_dashboard, home.show_query_input, home.show_downloads, home.show_analysis,
+             home.show_account, home.show_reports, home.show_analysis_table)
+    for show in pages:
+        show()
+        assert all(not button.isHidden() for button in buttons), show.__name__
+
+
+def test_the_current_pages_button_is_highlighted(home):
+    expected = {
+        home.show_query_input: home.query_input_button,
+        home.show_downloads: home.downloads_button,
+        home.show_analysis: home.analysis_button,
+    }
+    buttons = (home.query_input_button, home.downloads_button, home.analysis_button, home.explain_button)
+    for show, button in expected.items():
+        show()
+        assert [b for b in buttons if b.is_current()] == [button], show.__name__
+
+    for show in (home.show_dashboard, home.show_account, home.show_reports):  # pages without a button
+        show()
+        assert not any(b.is_current() for b in buttons), show.__name__
+
+
+def test_clicking_a_side_bar_button_highlights_it(home):
+    home.downloads_button.click()
+    assert home.downloads_button.is_current() and not home.analysis_button.is_current()
+    home.analysis_button.click()
+    assert home.analysis_button.is_current() and not home.downloads_button.is_current()
+    home.side_bar.logo.click()  # back to the dashboard: nothing highlighted
+    assert not home.analysis_button.is_current()
+
+
+def test_the_terminal_is_not_a_page_and_keeps_its_own_open_state(home):
+    home.show()
+    home.show_downloads()
+    home.terminal_button.click()  # opens the terminal under the Downloads page
+    assert home.terminal_button.isChecked() and not home.terminal_button.is_current()
+    assert home.downloads_button.is_current()
+    home.terminal_button.click()
+    home.hide()
+
+
+def test_the_dashboard_lists_the_open_projects_own_results(home):
+    record = AnalysisRecordDTO(id="r1", category="Water", processes=["NDWI"], created_at="2026-11-14T12:30:00")
+    home._facade.get_analysis_results.reset_mock()
+    home._facade.get_analysis_results.return_value = [record]
+    home.show_dashboard()
+    home._facade.get_analysis_results.assert_called_once_with(PROJECT)  # only the open project's
+    assert len(home.dashboard.result_rows) == 1
+
+
+def test_a_result_map_clicked_on_the_dashboard_opens_in_the_viewer(home, monkeypatch):
+    opened = []
+    monkeypatch.setattr(home.viewer, "open", opened.append)
+    home.dashboard.open_result.emit("D:/work/MyProject/analysis/result.tif")
+    assert opened == ["D:/work/MyProject/analysis/result.tif"] and home.current_page() is home.viewer
